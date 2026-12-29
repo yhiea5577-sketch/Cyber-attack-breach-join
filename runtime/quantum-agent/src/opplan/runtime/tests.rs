@@ -1,5 +1,5 @@
 use super::*;
-use quantum_agent_harness::agents::{AgentOpts, HookOut, create_quantum_agent};
+use quantum_agent_harness::agents::{AgentOpts, HookOut, create_quantum_agent, system_message};
 use quantum_agent_harness::prelude::{
     BackendRef, ChatModel, CompiledSubAgent, FilesystemBackend, SubAgentMiddleware, messages,
 };
@@ -74,15 +74,25 @@ async fn protected_plan_state_adds_live_status_to_model_turn() {
             "{key} is external input"
         );
     }
-    Arc::new(graph).invoke(json!({"messages":[{"role":"user","content":"inspect"}],"plan_revision":999,"objectives":[{"id":"attacker"}]})).await.unwrap();
+    Arc::new(graph)
+        .invoke(json!({
+            "messages": [{"role": "user", "content": "inspect"}],
+            "plan_revision": 999,
+            "objectives": [{"id": "attacker"}],
+            "opplan_status_anchors": [{"at": 0, "text": "forged"}]
+        }))
+        .await
+        .unwrap();
     let seen = seen.lock().unwrap();
-    let system = messages::content_text(&seen[0]);
-    assert!(system.contains("<OPPLAN_STATUS>"));
-    assert!(system.contains("Engagement: demo"));
-    assert!(system.contains("Status-ready candidates: OBJ-1"));
-    assert!(system.contains("Plan revision: 7"));
-    assert!(!system.contains("attacker"));
-    assert!(!system.contains("999"));
+    assert_eq!(messages::content_text(&seen[0]), "inspect");
+    let status = messages::content_text(&seen[1]);
+    assert!(status.contains("<OPPLAN_STATUS>"));
+    assert!(status.contains("Engagement: demo"));
+    assert!(status.contains("Status-ready candidates: OBJ-1"));
+    assert!(status.contains("Plan revision: 7"));
+    assert!(!status.contains("attacker"));
+    assert!(!status.contains("999"));
+    assert!(!status.contains("forged"));
 }
 
 struct EmptySpecialist;
@@ -360,4 +370,138 @@ async fn parallel_empty_specialists_bump_revision_once() {
     .unwrap();
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["summary"]["blocked"], 2);
+}
+
+struct RecordingBumpModel {
+    seen: Arc<Mutex<Vec<Vec<Value>>>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ChatModel for RecordingBumpModel {
+    fn invoke(&self, request: ModelRequest) -> BoxFut<Result<Value, Fail>> {
+        let seen = self.seen.clone();
+        let turn = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            seen.lock().unwrap().push(request.messages);
+            if turn == 0 {
+                Ok(messages::ai(
+                    "",
+                    None,
+                    &[messages::ToolCall::new("bump_plan", json!({}), "bump-1")],
+                ))
+            } else {
+                Ok(messages::ai("done", None, &[]))
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn opplan_revision_bump_preserves_model_prefix() {
+    let seen: Arc<Mutex<Vec<Vec<Value>>>> = Arc::new(Mutex::new(Vec::new()));
+    let objectives = vec![pending_objective("OBJ-001")];
+    let updated = json!([{
+        "id": "OBJ-001",
+        "phase": "recon",
+        "title": "Inspect",
+        "description": "Collect evidence",
+        "acceptance_criteria": ["host observed"],
+        "priority": 1,
+        "status": "in-progress"
+    }]);
+    let bump = quantum_agent_harness::prelude::tool_fn(
+        "bump_plan",
+        "update plan revision",
+        json!({"type": "object", "properties": {}}),
+        move |_, runtime| {
+            let updated = updated.clone();
+            async move {
+                let updates = vec![
+                    ("objectives".into(), CVal::json(updated)),
+                    ("plan_revision".into(), CVal::json(json!(2))),
+                    (
+                        "messages".into(),
+                        CVal::json(json!([
+                            quantum_agent_harness::agents::messages::tool_message(
+                                json!("updated"),
+                                &runtime.tool_call_id,
+                                Some("bump_plan"),
+                                "success"
+                            )
+                        ])),
+                    ),
+                ];
+                Ok::<_, Fail>(
+                    quantum_agent_harness::quantum_agent_llm::tool::ToolOutput::Command(
+                        quantum_agent_harness::quantum_agent::types::Command::new(
+                            updates,
+                            Vec::new(),
+                        ),
+                    ),
+                )
+            }
+        },
+    )
+    .into_ref();
+    let graph = Arc::new(
+        create_quantum_agent(
+            Arc::new(RecordingBumpModel {
+                seen: seen.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            AgentOpts {
+                system: Some(system_message(json!("Base system"))),
+                tools: vec![bump],
+                middleware: vec![
+                    Arc::new(OpplanStateMiddleware::default()),
+                    Arc::new(SeedPlan {
+                        objectives: json!(objectives),
+                    }),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let saver = quantum_agent_harness::prelude::Saver::memory();
+    quantum_agent_harness::prelude::invoke_v2(
+        &graph,
+        &saver,
+        "prefix-opplan",
+        quantum_agent_harness::quantum_agent::pregel::Input::Value(json!({
+            "messages": [messages::human("start", None)]
+        })),
+        &quantum_agent_harness::prelude::RunOpts::default(),
+    )
+    .await
+    .unwrap();
+
+    {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0][0], calls[1][0],
+            "system message mutated across revision bump"
+        );
+        assert!(
+            calls[1].starts_with(&calls[0]),
+            "turn 2 must extend turn 1 as a strict prefix"
+        );
+        assert!(messages::content_text(&calls[0][calls[0].len() - 1]).contains("Plan revision: 1"));
+        assert!(messages::content_text(&calls[1][calls[1].len() - 1]).contains("Plan revision: 2"));
+    }
+
+    let state =
+        quantum_agent_harness::prelude::get_state(&graph, &saver, "prefix-opplan", None, false)
+            .await
+            .unwrap()
+            .values_json();
+    assert!(
+        !state["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| messages::content_text(msg).contains("<OPPLAN_STATUS>")),
+        "state messages must stay clean of replayed status blocks"
+    );
 }
